@@ -4,6 +4,9 @@
 
 [Русская версия](README.md)
 
+Three variants: [GitHub hosting](pull.php), [GitLab hosting](gitlab/pull-gitlab.php),
+and [local Python CLI](pull.py). See [setup and CLI examples](docs/variants.en.md).
+
 `pull.php` downloads a ZIP archive of the chosen branch, unpacks it and copies
 the contents of the folder you pick into the directory the script itself lives
 in. No git, no SSH, no shell access on the server — just PHP and plain outbound

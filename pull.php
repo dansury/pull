@@ -1459,8 +1459,13 @@ function setup_field(string $name, string $label, string $value, string $placeho
     if ($textarea) {
         echo "<textarea id=\"f_{$name}\" name=\"{$name}\" rows=\"2\" placeholder=\"{$placeholder}\">{$value}</textarea>";
     } else {
-        $type = $password ? 'password' : 'text';
-        $auto = $password ? ' autocomplete="new-password"' : '';
+        // API credentials are not account passwords: do not trigger Chrome's
+        // generated-password or save-password flow. Keep the access password unchanged.
+        $isToken = $name === 'gh_token';
+        $type = $password && !$isToken ? 'password' : 'text';
+        $auto = $isToken
+            ? ' autocomplete="off" autocapitalize="none" spellcheck="false" data-1p-ignore data-lpignore="true" style="-webkit-text-security:disc"'
+            : ($password ? ' autocomplete="new-password"' : '');
         echo "<input id=\"f_{$name}\" name=\"{$name}\" type=\"{$type}\" placeholder=\"{$placeholder}\" value=\"{$value}\"{$auto}>";
     }
     echo "</div>";
