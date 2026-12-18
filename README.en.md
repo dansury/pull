@@ -7,9 +7,7 @@
 Three variants: [GitHub hosting](pull.php), [GitLab hosting](gitlab/pull-gitlab.php),
 and [local Python CLI](pull.py). See [setup and CLI examples](docs/variants.en.md).
 
-`pull.php` reads the exact commit’s file index and downloads only missing or
-changed files in the chosen directory. Unchanged files are not downloaded or
-rewritten. No Git, SSH or ZIP support is required: just PHP and outbound HTTPS.
+All three installers download only files added or changed in Git once a verified previous deployment is known. A repeat run on the same commit skips the file tree. On first use, the installer hashes local files and downloads only missing or different content. Files unchanged in Git are not overwritten, even if they were edited locally. There is no full ZIP fallback.
 
 It can track a **pull request** as well as a branch: the PR's head commit gets
 deployed, so a change can be looked at on a real server before it is merged. The
@@ -98,8 +96,7 @@ Honest limits:
 
 1. Resolve the tracked branch or pull request to an exact commit and request
    its Git tree.
-2. Hash local files and download only missing or different Git blobs. Verify
-   every required blob before making changes.
+2. Compare the tree to the previously verified file index. Hash changed paths (or all paths on first use) locally and verify any downloaded blobs before writing.
 3. Replace each changed file atomically, retaining local configuration and
    the paths in `keep_files`. Record the exact SHA after successful processing.
 4. An explicitly checked manual deletion removes only previously tracked files

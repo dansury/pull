@@ -20,7 +20,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 STATE = '.pull-state.json'
 LOCK = '.pull.lock'
 ALWAYS_KEEP = {STATE, LOCK, '.git', 'pull.py', 'pull.php', 'pull-config.php', 'pull-state.json',
-               'pull-deploy.lock', '.env', 'data', 'storage', 'uploads', 'vendor',
+               'pull-deploy.lock', '.env', '.agents', '.claude', '.codex', '.github', '.gitlab',
+               'data', 'storage', 'uploads', 'vendor',
                'node_modules', 'pull-archives', 'config.php', 'ai-config.php'}
 
 
@@ -59,12 +60,16 @@ def api(url, token, provider):
 
 def resolve(args, token):
     project = args.repo
+    tree_id = None
     if args.provider == 'github':
         base = 'https://api.github.com/repos/' + project
         data = api(base + (f'/pulls/{args.pr}' if args.pr else '/commits/' + quote(args.branch, safe='')),
                    token, args.provider)
         sha = data.get('head', {}).get('sha') if args.pr else data.get('sha')
         label = f'PR #{args.pr}' if args.pr else f'branch {args.branch}'
+        metadata = data.get('commit')
+        tree = metadata.get('tree') if not args.pr and isinstance(metadata, dict) else None
+        tree_id = tree.get('sha') if isinstance(tree, dict) else None
     else:
         base = args.gitlab_url + '/api/v4/projects/' + quote(project, safe='')
         data = api(base + (f'/merge_requests/{args.mr}' if args.mr else
@@ -75,7 +80,8 @@ def resolve(args, token):
         label = f'MR !{args.mr}' if args.mr else f'branch {args.branch}'
     if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha):
         raise PullError('API did not return a valid commit SHA; no files changed')
-    return {'sha': sha, 'project': project, 'label': label}
+    return {'sha': sha, 'project': project, 'label': label,
+            **({'tree_sha': tree_id} if isinstance(tree_id, str) and re.fullmatch(r'[a-f0-9]{40}', tree_id) else {})}
 
 
 def relative_parts(value):
@@ -124,8 +130,16 @@ def tree_rows(args, entry, token):
         raise PullError('Invalid commit SHA')
     base = project_url(args, entry)
     if args.provider == 'github':
-        tree = api(f'{base}/git/trees/{sha}?recursive=1', token, args.provider)
-        if tree.get('truncated') is not False or tree.get('sha') != sha or not isinstance(tree.get('tree'), list):
+        tree_id = entry.get('tree_sha')
+        if tree_id is None:
+            commit = api(f'{base}/git/commits/{sha}', token, args.provider)
+            if commit.get('sha') != sha or not isinstance(commit.get('tree'), dict):
+                raise PullError('GitHub did not return the requested immutable commit')
+            tree_id = commit['tree'].get('sha')
+        if not isinstance(tree_id, str) or not re.fullmatch(r'[a-f0-9]{40}', tree_id):
+            raise PullError('GitHub did not return a valid tree SHA')
+        tree = api(f'{base}/git/trees/{tree_id}?recursive=1', token, args.provider)
+        if tree.get('truncated') is not False or tree.get('sha') != tree_id or not isinstance(tree.get('tree'), list):
             raise PullError('GitHub did not return a complete tree at the requested revision')
         return tree['tree']
     rows = []
@@ -241,6 +255,8 @@ def apply_index(target, new, previous, pending, keep, prune, fetch):
         loaded = {}
         writes = {}
         for path, sha in new.items():
+            if previous is not None and previous.get(path) == sha:
+                continue
             dest = local_path(target, path)
             if local_sha(dest) == sha:
                 continue
@@ -265,7 +281,7 @@ def apply_index(target, new, previous, pending, keep, prune, fetch):
                 Path(temporary).unlink(missing_ok=True)
 
         next_names = {path.casefold() for path in new}
-        removed = {path: sha for path, sha in {**previous, **pending}.items()
+        removed = {path: sha for path, sha in {**(previous or {}), **pending}.items()
                    if path.casefold() not in next_names and not kept(path, keep)}
         deleted = blocked = 0
         if prune:
@@ -343,28 +359,35 @@ def run(args):
             print(json.dumps({'deployed': state.get('sha') if matches else None,
                               'tracked': entry, 'pinned': bool(matches and state.get('pinned'))}, indent=2))
             return
-        if args.check and matches and (state.get('pinned') or state.get('sha') == entry['sha']):
-            print('PINNED' if state.get('pinned') else 'UP-TO-DATE')
+        history = state.get('history', [])
+        active = next((item for item in history if item.get('sha') == state.get('sha')), {})
+        same_project = matches and active.get('project') == entry['project']
+        keep = {name.casefold() for name in ALWAYS_KEEP | set(args.keep)}
+        keep_fingerprint = hashlib.sha256(json.dumps(sorted(keep)).encode()).hexdigest()
+        unchanged = same_project and state.get('sha') == entry['sha'] and state.get('keep_fingerprint') == keep_fingerprint
+        if args.check and matches and state.get('pinned'):
+            print('PINNED')
+            return
+        if unchanged and not args.purge and not args.rollback and not state.get('pinned'):
+            print('UP-TO-DATE')
             return
         token = os.environ.get('GITLAB_TOKEN' if args.provider == 'gitlab' else 'GITHUB_TOKEN', '')
-        keep = {name.casefold() for name in ALWAYS_KEEP | set(args.keep)}
         index = tree_index(tree_rows(args, entry, token), args.subdir, keep)
-        managed = state.get('managed', {}) if matches else {}
-        pending = state.get('pending_removals', {}) if matches else {}
-        if matches and 'managed' not in state:
-            old_entry = next((item for item in state.get('history', []) if item.get('sha') == state.get('sha')), None)
-            if old_entry:
-                try:
-                    managed = tree_index(tree_rows(args, old_entry, token), args.subdir, keep)
-                except PullError:
-                    print('Warning: previous tree unavailable; preserving untracked files', file=sys.stderr)
+        managed = state.get('managed') if same_project else None
+        pending = state.get('pending_removals', {}) if same_project else {}
+        if same_project and managed is None:
+            try:
+                managed = index if active['sha'] == entry['sha'] else tree_index(
+                    tree_rows(args, active, token), args.subdir, keep)
+            except PullError:
+                print('Warning: previous tree unavailable; preserving untracked files', file=sys.stderr)
         copied, downloaded, deleted, blocked, pending = apply_index(
             target, index, managed, pending, keep, args.purge and not args.check and not args.rollback,
             lambda sha: fetch_blob(args, entry, token, sha))
         entry.update(at=datetime.now(timezone.utc).isoformat(), files=copied, deleted=deleted)
         history = [entry] + [item for item in state.get('history', []) if item.get('sha') != entry['sha']] if matches else [entry]
         new_state = dict(identity=identity, sha=entry['sha'], pinned=bool(args.rollback), history=history[:20],
-                         managed=index, pending_removals=pending)
+                         managed=index, pending_removals=pending, keep_fingerprint=keep_fingerprint)
         fd, temporary = tempfile.mkstemp(prefix='.pull-state-', dir=target)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as output:

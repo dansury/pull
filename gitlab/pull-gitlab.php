@@ -35,7 +35,7 @@ const STATE_FILE  = 'pull-gitlab-state.json';
 const DEPLOY_LOCK = 'pull-gitlab-deploy.lock';
 const ALWAYS_KEEP = ['pull.php', 'pull-config.php', 'pull-state.json', 'pull-deploy.lock', DEPLOY_LOCK,
     'pull-gitlab.php', 'pull-gitlab-config.php', 'pull-gitlab-state.json',
-    '.git', '.env', 'data', 'storage', 'uploads', 'vendor', 'node_modules', 'pull-archives', 'config.php', 'ai-config.php'];
+    '.git', '.env', '.agents', '.claude', '.codex', '.github', '.gitlab', 'data', 'storage', 'uploads', 'vendor', 'node_modules', 'pull-archives', 'config.php', 'ai-config.php'];
 
 // GitLab instance and API v4; GITLAB_URL supports self-managed installations.
 define('GITLAB_URL', rtrim((string)(getenv('GITLAB_URL') ?: 'https://gitlab.com'), '/'));
@@ -200,30 +200,35 @@ if ($checkOnly && !$isRollback && !empty($state['pinned'])) {
     exit;
 }
 
-if ($checkOnly) {
-    if (($state['scope'] ?? null) === $scope && $track['sha'] === $deployed) {
-        term("check: already up to date — nothing to do");
-        print_finish_banner($startTs, $startStr, $tz, true, 0, null, 'UP-TO-DATE');
-        end_output();
-        exit;
-    } else {
-        term("check: new commit found — deploying");
-    }
-}
-term("");
-
 $target = __DIR__;
 $keep = array_values(array_unique(array_merge(ALWAYS_KEEP, $config['keep_files'])));
+sort($keep, SORT_STRING);
+$keepHash = hash('sha256', implode("\0", $keep));
 $project = (string)($track['from']['project'] ?? $track['pr']['source_project_id'] ?? $config['repo']);
-$managed = ($state['scope'] ?? null) === $scope && is_array($state['managed'] ?? null)
-    ? $state['managed'] : [];
-$pending = ($state['scope'] ?? null) === $scope && is_array($state['pending_removals'] ?? null)
+if (!$isRollback && !$prune && empty($state['pinned']) && incremental_current($state, $track, $scope, $project, $keepHash)) {
+    term('downloaded 0 changed blobs; installed 0 files');
+    print_finish_banner($startTs, $startStr, $tz, true, 0, null, 'UP-TO-DATE', $track);
+    end_output();
+    exit;
+}
+if ($checkOnly) term('check: new commit found — deploying');
+term("");
+
+$sameProject = ($state['scope'] ?? null) === $scope && (string)($state['project'] ?? '') === $project;
+$knownPrior = $sameProject && is_array($state['managed'] ?? null);
+$managed = $knownPrior ? $state['managed'] : [];
+$pending = $sameProject && is_array($state['pending_removals'] ?? null)
     ? $state['pending_removals'] : [];
 try {
     $next = incremental_gitlab_index($project, $config['subdir'], $track['sha'], $glToken, $keep);
     if (($state['scope'] ?? null) === null && incremental_sha($deployed)) {
         // Migrate old state only when the old commit is still verifiable in this repository.
-        try { $managed = incremental_gitlab_index((string)($state['project'] ?? $state['pr']['source_project_id'] ?? $config['repo']), $config['subdir'], $deployed, $glToken, $keep); }
+        try {
+            $previousProject = (string)($state['project'] ?? $state['pr']['source_project_id'] ?? $config['repo']);
+            $managed = $project === $previousProject && $deployed === $track['sha']
+                ? $next : incremental_gitlab_index($previousProject, $config['subdir'], $deployed, $glToken, $keep);
+            $knownPrior = $project === $previousProject;
+        }
         catch (RuntimeException $error) {
             term('warning: previous tree not available; untracked files will be preserved');
         }
@@ -231,7 +236,7 @@ try {
     $result = incremental_apply($target, $next, $managed, $pending, $keep, $prune && !$isRollback,
         static function (string $sha) use ($project, $glToken): array {
             return incremental_gitlab_blob($project, $sha, $glToken);
-        });
+        }, $knownPrior);
     $copied = $result['copied'];
     $deleted = $result['deleted'];
     term('downloaded ' . $result['downloaded'] . ' changed blobs; installed ' . $copied . ' files');
@@ -259,7 +264,7 @@ state_record_deploy([
     'files'    => $copied,
     'deleted'  => $deleted,
     'rollback' => $isRollback,
-], $isRollback, ['scope' => $scope, 'managed' => $next, 'pending_removals' => $result['pending']]);
+], $isRollback, ['scope' => $scope, 'keep_hash' => $keepHash, 'managed' => $next, 'pending_removals' => $result['pending']]);
 } catch (RuntimeException $error) {
     term('error: files were processed, but deployment state was not saved; retry after checking storage');
     print_finish_banner($startTs, $startStr, $tz, false);
@@ -545,6 +550,9 @@ function gl_api(string $path, string $token): array {
     if ($code === 404) return [null, 'http 404 — no such repo/ref, or the token cannot see it'];
     if ($code !== 0 && $code !== 200) return [null, "http {$code}"];
 
+    if (strpos($path, '/repository/tree?') !== false && strpos(ltrim($body), '[') !== 0) {
+        return [null, 'GitLab tree response is not a JSON list'];
+    }
     $data = json_decode($body, true);
     if (!is_array($data)) return [null, 'unreadable answer from GitLab API'];
     return [$data, ''];
@@ -905,7 +913,14 @@ function incremental_blob(array $reply, string $sha): string {
 }
 
 /** Stage and verify all needed bodies before any site file changes. Return durable removal candidates. */
-function incremental_apply(string $root, array $next, array $previous, array $pending, array $keep, bool $prune, callable $fetch): array {
+function incremental_current(array $state, array $track, string $scope, string $project, string $keepHash): bool {
+    return ($state['scope'] ?? null) === $scope && ($state['keep_hash'] ?? null) === $keepHash
+        && (string)($state['project'] ?? '') === $project
+        && ($state['sha'] ?? null) === ($track['sha'] ?? null) && incremental_sha((string)($track['sha'] ?? ''));
+}
+
+function incremental_apply(string $root, array $next, array $previous, array $pending, array $keep, bool $prune, callable $fetch,
+    bool $knownPrior = false): array {
     $stage = sys_get_temp_dir() . '/pull-blobs-' . bin2hex(random_bytes(12));
     if (!mkdir($stage, 0700)) throw new RuntimeException('Cannot create private download directory.');
     $writes = [];
@@ -917,7 +932,7 @@ function incremental_apply(string $root, array $next, array $previous, array $pe
     try {
         foreach ($next as $path => $sha) {
             $path = (string)$path;
-            if (incremental_kept($path, $keep)) continue;
+            if (incremental_kept($path, $keep) || ($knownPrior && ($previous[$path] ?? null) === $sha)) continue;
             $local = incremental_local($root, $path);
             if (incremental_file_sha($local) === $sha) continue;
             if (!isset($blobs[$sha])) {
