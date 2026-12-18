@@ -26,13 +26,15 @@ $neurosaas_engine = <<<'NEUROSAAS_ENGINE_20'
 //
 // Optional password gate (set during setup): the password is stored hashed and
 // can be remembered in a cookie. For cron, send it as the X-Pull-Password header.
-// Optional purge: after copying, delete everything that is no longer in the repo.
+// A manual pull can remove unchanged copies of files previously managed by this installer.
 
 declare(strict_types=1);
 
 const CONFIG_FILE = 'pull-config.php';
 const STATE_FILE  = 'pull-state.json';
-const ALWAYS_KEEP = ['pull.php', 'pull-config.php', 'pull-state.json'];
+const DEPLOY_LOCK = 'pull-deploy.lock';
+const ALWAYS_KEEP = ['pull.php', 'pull-config.php', 'pull-state.json', DEPLOY_LOCK,
+    '.git', '.env', 'data', 'storage', 'uploads', 'vendor', 'node_modules', 'pull-archives', 'config.php', 'ai-config.php'];
 
 // Prefilled fine-grained token form: everything but the repository picker can be
 // set from the URL. See docs.github.com -> "Pre-filling personal access token details".
@@ -104,8 +106,34 @@ if (isset($_GET['status']))  { emit_status_json($config, $ghToken); exit; }
 if (isset($_GET['watch']))   { render_watch_page($config);          exit; }
 if (isset($_GET['history'])) { render_history_page($config);        exit; }
 
+$action = $_POST['pull_action'] ?? '';
+if ($action === 'interval' || $action === 'deploy') {
+    if ($config['password_hash'] === '' || !pull_checked_form($config['password_hash'])) {
+        http_response_code(403); exit('A password-protected panel and a valid form session are required.');
+    }
+}
+if ($action === 'interval') {
+    $interval = tracking_interval($_POST['interval'] ?? null);
+    if ($interval === null) { http_response_code(422); exit('Use an interval from 15 to 86400 seconds.'); }
+    try {
+        $lock = incremental_lock();
+        $saved = state_read();
+        $saved['watch_interval'] = $interval;
+        state_write($saved);
+    } catch (RuntimeException $error) {
+        http_response_code(503); exit($error->getMessage());
+    }
+    header('Location: ?watch=1', true, 303);
+    exit;
+}
+if (!$plain && !isset($_GET['check']) && !isset($_GET['rollback']) && !isset($_POST['rollback'])
+    && $action !== 'deploy') { render_watch_page($config); exit; }
+
 // ?check=1 deploys only when the tracked ref moved since the last successful pull.
 $checkOnly = isset($_GET['check']);
+$prune = !$checkOnly && $action === 'deploy' && ($_POST['prune'] ?? '') === '1';
+try { $lock = incremental_lock(); }
+catch (RuntimeException $error) { http_response_code(409); exit($error->getMessage()); }
 
 // A rollback re-deploys a commit that already stood on this server. The version is
 // looked up in the deploy log, so only what actually ran here can be rolled back to.
@@ -116,9 +144,11 @@ $rollbackTo = trim((string)($_POST['rollback'] ?? $_GET['rollback'] ?? ''));
 // right after, as it always did.
 $state    = state_read();
 $deployed = (string)($state['sha'] ?? '');
+$scope = hash('sha256', strtolower($config['repo']) . "\0" . $config['subdir']);
 $track    = $rollbackTo !== ''
     ? resolve_rollback($rollbackTo, $state)
     : resolve_target($config, $ghToken);
+if (!incremental_sha($track['sha'])) $track['fatal'] = true;
 if ($track['fatal']) http_response_code(502);
 
 start_output($plain);
@@ -169,9 +199,7 @@ if ($checkOnly && !$isRollback && !empty($state['pinned'])) {
 }
 
 if ($checkOnly) {
-    if ($track['sha'] === '') {
-        term("check: head commit unknown — deploying anyway");
-    } elseif ($track['sha'] === $deployed) {
+    if (($state['scope'] ?? null) === $scope && $track['sha'] === $deployed) {
         term("check: already up to date — nothing to do");
         print_finish_banner($startTs, $startStr, $tz, true, 0, null, 'UP-TO-DATE');
         end_output();
@@ -183,130 +211,38 @@ if ($checkOnly) {
 term("");
 
 $target = __DIR__;
-$tmp    = sys_get_temp_dir() . '/pull_' . bin2hex(random_bytes(6));
-if (!mkdir($tmp, 0755, true)) {
-    http_response_code(500);
-    term("error: cannot create temp dir");
-    print_finish_banner($startTs, $startStr, $tz, false);
-    end_output();
-    exit;
-}
-
-$authHeaders = $ghToken !== '' ? ["Authorization: Bearer {$ghToken}"] : [];
-
-// With a resolved commit we download that exact sha: the deploy then matches what
-// was reported above, and PR heads are reachable this way while branch names are not.
-$zipUrls = $track['sha'] !== ''
-    ? [
-        sprintf('https://api.github.com/repos/%s/zipball/%s', $config['repo'], $track['sha']),
-        sprintf('https://codeload.github.com/%s/zip/%s', $config['repo'], $track['sha']),
-    ]
-    : [
-        sprintf('https://api.github.com/repos/%s/zipball/%s', $config['repo'], $config['branch']),
-        sprintf('https://codeload.github.com/%s/zip/refs/heads/%s', $config['repo'], $config['branch']),
-        sprintf('https://github.com/%s/archive/refs/heads/%s.zip', $config['repo'], $config['branch']),
-    ];
-$zipFile = $tmp . '/repo.zip';
-
-if ($ghToken === '') {
-    term("warning: no GitHub token set — private repo downloads will return 404");
-}
-
-$bytes = 0;
-$lastErr = '';
-foreach ($zipUrls as $zipUrl) {
-    term("downloading {$zipUrl}");
-    [$bytes, $lastErr] = download($zipUrl, $zipFile, $authHeaders);
-    if ($bytes > 0) break;
-    term("  failed: {$lastErr}");
-}
-if ($bytes <= 0) {
-    cleanup($tmp);
-    http_response_code(502);
-    term("download failed: {$lastErr}");
-    if (strpos($lastErr, 'http 404') !== false || strpos($lastErr, 'http 401') !== false) {
-        foreach (token_hint_lines($config) as $line) term($line);
-    }
-    print_finish_banner($startTs, $startStr, $tz, false);
-    end_output();
-    exit;
-}
-term("downloaded {$bytes} bytes");
-
-if (!class_exists('ZipArchive')) {
-    cleanup($tmp);
-    http_response_code(500);
-    term("error: ZipArchive extension not available");
-    print_finish_banner($startTs, $startStr, $tz, false);
-    end_output();
-    exit;
-}
-
-$zip = new ZipArchive();
-if ($zip->open($zipFile) !== true) {
-    cleanup($tmp);
-    http_response_code(500);
-    term("error: cannot open zip");
-    print_finish_banner($startTs, $startStr, $tz, false);
-    end_output();
-    exit;
-}
-if (!$zip->extractTo($tmp)) {
-    $zip->close();
-    cleanup($tmp);
-    http_response_code(500);
-    term("error: extract failed");
-    print_finish_banner($startTs, $startStr, $tz, false);
-    end_output();
-    exit;
-}
-$zip->close();
-term("extracted archive");
-
-$src = null;
-$subdir = $config['subdir'] !== '' ? $config['subdir'] : '.';
-foreach (scandir($tmp) as $entry) {
-    if ($entry === '.' || $entry === '..') continue;
-    $candidate = $subdir === '.' ? $tmp . '/' . $entry : $tmp . '/' . $entry . '/' . $subdir;
-    if (is_dir($candidate)) { $src = $candidate; break; }
-}
-if ($src === null) {
-    cleanup($tmp);
-    http_response_code(500);
-    term("error: '{$subdir}' not found inside the archive");
-    print_finish_banner($startTs, $startStr, $tz, false);
-    end_output();
-    exit;
-}
-
 $keep = array_values(array_unique(array_merge(ALWAYS_KEEP, $config['keep_files'])));
-term("copying into {$target} (preserving: " . implode(', ', $keep) . ")");
-$copied = 0;
-$failed = [];
-copyTree($src, $target, $keep, $copied, $failed);
-
-term("copied {$copied} changed files (unchanged ones are left as they are)");
-if ($failed) {
-    term("warning: " . count($failed) . " files could not be written, e.g. " . $failed[0]);
+$managed = ($state['scope'] ?? null) === $scope && is_array($state['managed'] ?? null)
+    ? $state['managed'] : [];
+$pending = ($state['scope'] ?? null) === $scope && is_array($state['pending_removals'] ?? null)
+    ? $state['pending_removals'] : [];
+try {
+    $next = incremental_github_index($config, $track['sha'], $ghToken, $keep);
+    if (($state['scope'] ?? null) === null && incremental_sha($deployed)) {
+        // Migrate old state only when the old commit is still verifiable in this repository.
+        try { $managed = incremental_github_index($config, $deployed, $ghToken, $keep); }
+        catch (RuntimeException $error) {
+            term('warning: previous tree not available; untracked files will be preserved');
+        }
+    }
+    $result = incremental_apply($target, $next, $managed, $pending, $keep, $prune && !$isRollback,
+        static function (string $sha) use ($config, $ghToken): array {
+            return incremental_github_blob($config['repo'], $sha, $ghToken);
+        });
+    $copied = $result['copied'];
+    $deleted = $result['deleted'];
+    term('downloaded ' . $result['downloaded'] . ' changed blobs; installed ' . $copied . ' files');
+    if ($result['blocked']) term('warning: kept locally modified or unsafe removal candidates: ' . $result['blocked']);
+} catch (RuntimeException $error) {
+    term('error: ' . $error->getMessage());
+    print_finish_banner($startTs, $startStr, $tz, false);
+    end_output();
+    exit;
 }
-
-// Purge runs only after a successful copy, so a failed download never deletes anything.
-$deleted = null;
-if ($config['purge']) {
-    term("purge: on — deleting everything that is no longer in the repository (irreversible)");
-    $deletedFiles = 0;
-    $deletedDirs  = 0;
-    purgeExtra($src, $target, $keep, $deletedFiles, $deletedDirs);
-    $deleted = $deletedFiles;
-    term("deleted {$deletedFiles} files, {$deletedDirs} directories");
-} else {
-    term("purge: off — files removed from the repository stay on the server");
-}
-
-cleanup($tmp); // only now — purge compares the target against $src
 
 // Remember what is live and append to the deploy log: that is what the next
 // ?check=1 compares against, and what a rollback can later reach back to.
+try {
 state_record_deploy([
     'sha'      => $track['sha'],
     'ref'      => $track['ref'],
@@ -319,7 +255,13 @@ state_record_deploy([
     'files'    => $copied,
     'deleted'  => $deleted,
     'rollback' => $isRollback,
-], $isRollback);
+], $isRollback, ['scope' => $scope, 'managed' => $next, 'pending_removals' => $result['pending']]);
+} catch (RuntimeException $error) {
+    term('error: files were processed, but deployment state was not saved; retry after checking storage');
+    print_finish_banner($startTs, $startStr, $tz, false);
+    end_output();
+    exit;
+}
 
 if ($track['sha'] !== '') term("deployed commit " . short_sha($track['sha']) . " recorded in " . STATE_FILE);
 if ($isRollback) {
@@ -431,13 +373,13 @@ function load_config(string $path): array {
         // Both default to "off" when the key is missing, so a config written by an
         // older version keeps working and never starts deleting files by surprise.
         'password_hash' => (string)($raw['password_hash'] ?? ''),
-        'purge'         => (bool)($raw['purge'] ?? false),
+        'purge'         => false, // Legacy mirror settings never authorize deletion.
         // Tracking. A config written before tracking existed has no 'source' key,
         // so it keeps behaving exactly as it did: plain branch deploys, no auto-pull.
         'source'        => ((string)($raw['source'] ?? '') === 'pr' || (int)($raw['pr_number'] ?? 0) > 0) ? 'pr' : 'branch',
         'pr_number'     => max(0, (int)($raw['pr_number'] ?? 0)),
         'auto_pull'     => (bool)($raw['auto_pull'] ?? false),
-        'auto_interval' => max(AUTO_INTERVAL_MIN, (int)($raw['auto_interval'] ?? AUTO_INTERVAL_DEF)),
+        'auto_interval' => tracking_interval(state_read()['watch_interval'] ?? $raw['auto_interval'] ?? null) ?? AUTO_INTERVAL_DEF,
     ];
 }
 
@@ -453,21 +395,25 @@ function state_path(): string {
 
 // The deploy log: which commit is currently live. Missing or unreadable = nothing deployed yet.
 function state_read(): array {
-    if (!is_file(state_path())) return [];
+    if (!is_file(state_path()) || is_link(state_path())) return [];
     $raw = json_decode((string)@file_get_contents(state_path()), true);
     return is_array($raw) ? $raw : [];
 }
 
 function state_write(array $state): void {
     $json = json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    if ($json === false) return;
-    @file_put_contents(state_path(), $json . "\n", LOCK_EX);
-    @chmod(state_path(), 0600); // it lives in the web root — keep PR titles out of public reach
+    if ($json === false || is_link(state_path())) throw new RuntimeException('Cannot write deployment state.');
+    $temp = tempnam(__DIR__, '.pull-state-');
+    try {
+        if ($temp === false || dirname($temp) !== __DIR__ || !chmod($temp, 0600)
+            || file_put_contents($temp, $json . "\n") !== strlen($json) + 1
+            || !rename($temp, state_path())) throw new RuntimeException('Cannot write deployment state.');
+    } finally { if (is_string($temp) && is_file($temp)) @unlink($temp); }
 }
 
 // Appends a deploy to the log and marks what is live. $pinned is set by a rollback:
 // it tells the automatic paths to stand down so they do not undo it.
-function state_record_deploy(array $entry, bool $pinned): void {
+function state_record_deploy(array $entry, bool $pinned, array $extra = []): void {
     $state   = state_read();
     $history = isset($state['history']) && is_array($state['history']) ? $state['history'] : [];
 
@@ -479,7 +425,7 @@ function state_record_deploy(array $entry, bool $pinned): void {
         array_unshift($history, $entry);
     }
 
-    $state            = $entry;
+    $state            = $entry + $extra + (isset($state['watch_interval']) ? ['watch_interval' => $state['watch_interval']] : []);
     $state['pinned']  = $pinned;
     $state['history'] = array_slice($history, 0, HISTORY_MAX);
     state_write($state);
@@ -564,7 +510,7 @@ function gh_api(string $path, string $token): array {
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_TIMEOUT        => 20,
             CURLOPT_CONNECTTIMEOUT => 10,
             CURLOPT_HTTPHEADER     => $headers,
@@ -583,7 +529,7 @@ function gh_api(string $path, string $token): array {
             'header'         => $hdr,
             'timeout'        => 20,
             'ignore_errors'  => true,
-            'follow_location'=> 1,
+            'follow_location'=> 0,
         ]]);
         $body = (string)@file_get_contents($url, false, $ctx);
         foreach ($http_response_header ?? [] as $h) {
@@ -594,15 +540,14 @@ function gh_api(string $path, string $token): array {
     if ($code === 401) return [null, 'http 401 — the token is invalid, expired or revoked'];
     if ($code === 403) return [null, 'http 403 — rate limited, or the token is not allowed here'];
     if ($code === 404) return [null, 'http 404 — no such repo/ref, or the token cannot see it'];
-    if ($code >= 400)  return [null, "http {$code}"];
+    if ($code !== 200) return [null, "http {$code}"];
 
     $data = json_decode($body, true);
     if (!is_array($data)) return [null, 'unreadable answer from api.github.com'];
     return [$data, ''];
 }
 
-// Works out the exact commit to deploy. 'fatal' means there is no safe fallback
-// and the caller must abort; a soft 'error' means "deploy the branch tip blindly".
+// Resolve an exact commit; incomplete API responses never authorize a deployment.
 function resolve_target(array $config, string $token): array {
     $out = [
         'mode' => $config['source'], 'ref' => '', 'sha' => '', 'label' => '',
@@ -852,7 +797,9 @@ function render_history_page(array $config): void {
 // when auto-deploy is on, streams a pull as soon as the tracked head moves.
 function render_watch_page(array $config): void {
     $h = function ($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); };
+    $csrf = $config['password_hash'] === '' ? '' : pull_csrf($config['password_hash']);
     $cfg = json_encode([
+        'csrf'     => $csrf,
         'interval' => $config['auto_interval'],
         'auto'     => $config['auto_pull'],
         'pinned'   => !empty(state_read()['pinned']),
@@ -877,164 +824,238 @@ function render_watch_page(array $config): void {
     echo "<label class=\"chk\"><input id=\"auto\" type=\"checkbox\"" . ($config['auto_pull'] ? ' checked' : '') . ">";
     echo "<span class=\"t\">auto-deploy when the tracked head moves</span></label>";
     echo "<button id=\"now\" class=\"btn\" type=\"button\">$ deploy_now</button>";
+    if ($csrf !== '') {
+        echo "<label class=\"chk\"><input id=\"prune\" type=\"checkbox\"> Remove unchanged files deleted from the repository (this run only)</label>";
+    }
     echo "<span class=\"mute\" id=\"tick\"></span>";
     echo "</div>";
 
+    if ($csrf !== '') {
+        echo "<form method=\"post\" action=\"?\"><input type=\"hidden\" name=\"pull_action\" value=\"interval\">"
+            . "<input type=\"hidden\" name=\"csrf\" value=\"" . $h($csrf) . "\">"
+            . "<label>Tracking interval (seconds) <input name=\"interval\" type=\"number\" min=\"15\" max=\"86400\" required value=\""
+            . $h($config['auto_interval']) . "\"></label> <button class=\"btn\">Save interval</button></form>";
+    } else {
+        echo "<p class=\"mute\">Set a deploy password to change tracking settings or enable manual deletion.</p>";
+    }
     echo "<pre id=\"out\" class=\"out\"></pre></div>";
     echo "<script>window.__watch = {$cfg};</script>";
     echo watch_js();
     echo "</body></html>";
 }
 
-// ---------- download / copy ----------
+// ---------- incremental deployment ----------
 
-function download(string $url, string $dest, array $extraHeaders = []): array {
-    @unlink($dest);
-    if (function_exists('curl_init')) {
-        $fp = fopen($dest, 'wb');
-        if (!$fp) return [0, 'cannot open destination file'];
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_FILE           => $fp,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_USERAGENT      => 'pull.php',
-            CURLOPT_TIMEOUT        => 300,
-            CURLOPT_CONNECTTIMEOUT => 30,
-            CURLOPT_HTTPHEADER     => $extraHeaders,
-        ]);
-        $ok       = curl_exec($ch);
-        $errno    = curl_errno($ch);
-        $errstr   = curl_error($ch);
-        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-        fclose($fp);
-        if (!$ok || $errno !== 0) {
-            return [0, "curl errno {$errno}: {$errstr} (http {$httpCode})"];
-        }
-        if ($httpCode >= 400) {
-            return [0, "http {$httpCode}"];
-        }
-        $size = (int)@filesize($dest);
-        return [$size, $size > 0 ? '' : 'empty file'];
+function incremental_path(string $path): bool {
+    if ($path === '' || strlen($path) > 1024 || preg_match('~[\x00-\x1f\x7f\\\\:]~', $path)) return false;
+    foreach (explode('/', $path) as $part) {
+        if ($part === '' || $part === '.' || $part === '..') return false;
     }
-    if (!ini_get('allow_url_fopen')) {
-        return [0, 'no curl and allow_url_fopen=Off'];
-    }
-    $hdr = "User-Agent: pull.php\r\n";
-    foreach ($extraHeaders as $h) $hdr .= $h . "\r\n";
-    $ctx = stream_context_create(['http' => [
-        'header'          => $hdr,
-        'timeout'         => 300,
-        'follow_location' => 1,
-    ]]);
-    $err = '';
-    set_error_handler(function ($_, $msg) use (&$err) { $err = $msg; return true; });
-    $ok = copy($url, $dest, $ctx);
-    restore_error_handler();
-    if (!$ok) return [0, $err ?: 'copy() failed'];
-    $size = (int)@filesize($dest);
-    return [$size, $size > 0 ? '' : 'empty file'];
+    return true;
 }
 
-// The site is being served while this runs, so a file is never rewritten in place:
-// copy() truncates first, and a request in between gets half of it (a half app.js
-// is a page that never loads). Each file is written next to its target and renamed
-// over it; a file whose bytes already match is left alone, so its mtime — the
-// browser's cache key — survives a deploy that did not change it.
-// $failed collects the files that could not be written.
-function copyTree(string $from, string $to, array $keepTopLevel, int &$copied, array &$failed): void {
-    if (!is_dir($to) && !@mkdir($to, 0755, true) && !is_dir($to)) {
-        $failed[] = $to . '/';
-        return;
+function incremental_kept(string $path, array $keep): bool {
+    foreach ($keep as $rule) {
+        if (!is_string($rule)) continue;
+        $rule = trim($rule, '/');
+        if ($rule !== '' && ($path === $rule || strpos($path, $rule . '/') === 0)) return true;
     }
-    foreach (new DirectoryIterator($from) as $f) {
-        if ($f->isDot()) continue;
-        $name = $f->getFilename();
-        if ($keepTopLevel && in_array($name, $keepTopLevel, true)) continue;
-        $s = $f->getPathname();
-        $d = $to . '/' . $name;
-        if ($f->isDir()) {
-            copyTree($s, $d, [], $copied, $failed);
-            continue;
+    return false;
+}
+
+/** Never follow destination symlinks, including dangling links and links in a parent component. */
+function incremental_local(string $root, string $path): string {
+    if (!incremental_path($path)) throw new RuntimeException('Invalid path in deployment index.');
+    $parts = explode('/', $path);
+    foreach ($parts as $i => $part) {
+        $root .= '/' . $part;
+        clearstatcache(true, $root);
+        if (is_link($root) || (file_exists($root) && ($i === count($parts) - 1 ? !is_file($root) : !is_dir($root)))) {
+            throw new RuntimeException('Unsafe destination or a file/directory conflict: ' . $path);
         }
-        if (sameContent($s, $d)) continue;
-        // A link the operator made is written through, as always: renaming over it
-        // would replace the link itself with a plain file.
-        $ok = is_link($d) ? @copy($s, $d) : replaceFile($s, $d);
-        if ($ok) $copied++;
-        else $failed[] = $d;
     }
+    return $root;
 }
 
-function sameContent(string $a, string $b): bool {
-    return is_file($b) && @filesize($a) === @filesize($b)
-        && @hash_file('sha1', $a) === @hash_file('sha1', $b);
+function incremental_file_sha(string $file): ?string {
+    if (!is_file($file)) return null;
+    $handle = @fopen($file, 'rb');
+    if ($handle === false) throw new RuntimeException('Cannot read an existing destination file.');
+    try {
+        $stat = fstat($handle);
+        if ($stat === false) throw new RuntimeException('Cannot read destination file size.');
+        $hash = hash_init('sha1');
+        hash_update($hash, "blob " . $stat['size'] . "\0");
+        if (hash_update_stream($hash, $handle) !== $stat['size']) throw new RuntimeException('Destination file changed during verification.');
+        return hash_final($hash);
+    } finally { fclose($handle); }
 }
 
-// Swaps $dst for a copy of $src in one rename() — atomic on one filesystem, so a
-// reader sees the old file or the new one, never a partial one.
-function replaceFile(string $src, string $dst): bool {
-    static $pending = '';   // the temp file being written right now
-    static $armed = false;
-    if (!$armed) {
-        $armed = true;
-        // A time limit hit mid-copy still runs this: no half-written leftovers.
-        register_shutdown_function(function () use (&$pending) {
-            if ($pending !== '') @unlink($pending);
-        });
-    }
-    $pending = dirname($dst) . '/.' . basename($dst) . '.pull-' . getmypid();
-    $ok = @copy($src, $pending);
-    // copy() over an existing file kept its mode; a renamed-in file must keep it too.
-    if ($ok && is_file($dst)) @chmod($pending, fileperms($dst) & 0777);
-    if ($ok && @rename($pending, $dst)) {
-        $pending = '';
-        return true;
-    }
-    @unlink($pending);
-    $pending = '';
-    return @copy($src, $dst);   // a host that refuses the temp file or rename: the old way
+function incremental_sha(string $sha): bool {
+    return preg_match('/\A[a-f0-9]{40}\z/D', $sha) === 1;
 }
 
-// Mirror mode: delete everything in $dst that has no counterpart in $src.
-// Top-level names in $keepTopLevel are skipped entirely. Symlinks are never
-// followed — the link itself is removed, whatever it points at stays untouched.
-function purgeExtra(string $src, string $dst, array $keepTopLevel, int &$files, int &$dirs): void {
-    // A missing source would make every target file look obsolete — refuse to delete.
-    if (!is_dir($src) || !is_dir($dst)) return;
-    foreach (new DirectoryIterator($dst) as $f) {
-        if ($f->isDot()) continue;
-        $name = $f->getFilename();
-        if ($keepTopLevel && in_array($name, $keepTopLevel, true)) continue;
-        $d = $f->getPathname();
-        $s = $src . '/' . $name;
-        if ($f->isLink()) {
-            if (!file_exists($s)) { @unlink($d); $files++; }
-            continue;
+/** Normalize provider tree rows, scoped to the configured site directory. */
+function incremental_index(array $rows, string $subdir, array $keep): array {
+    $subdir = $subdir === '' || $subdir === '.' ? '' : trim($subdir, '/');
+    if ($subdir !== '' && !incremental_path($subdir)) throw new RuntimeException('Invalid deployment subdirectory.');
+    $seenSubdir = $subdir === '';
+    $index = [];
+    foreach ($rows as $item) {
+        $path = $item['path'] ?? null;
+        if (!is_string($path) || !incremental_path($path)) throw new RuntimeException('Unsupported path in repository tree.');
+        $type = $item['type'] ?? '';
+        if ($path === $subdir && $type === 'tree') $seenSubdir = true;
+        if ($subdir !== '' && strpos($path, $subdir . '/') !== 0) continue;
+        if ($subdir !== '') $path = substr($path, strlen($subdir) + 1);
+        if ($type === 'tree' || incremental_kept($path, $keep)) continue;
+        if ($type !== 'blob' || !in_array($item['mode'] ?? '', ['100644', '100755'], true)) {
+            throw new RuntimeException('Unsupported entry (e.g. link or submodule): ' . $path);
         }
-        if ($f->isDir()) {
-            if (is_dir($s)) {
-                purgeExtra($s, $d, [], $files, $dirs);
-            } else {
-                rmTree($d, $files, $dirs);
+        $sha = $item['sha'] ?? $item['id'] ?? '';
+        if (!is_string($sha) || !incremental_sha($sha) || array_key_exists($path, $index)) {
+            throw new RuntimeException('Invalid or duplicate blob in repository tree.');
+        }
+        $index[$path] = $sha;
+    }
+    if (!$seenSubdir) throw new RuntimeException('Configured subdirectory does not exist in this commit.');
+    ksort($index, SORT_STRING);
+    return $index;
+}
+
+function incremental_blob(array $reply, string $sha): string {
+    $bytes = ($reply['encoding'] ?? null) === 'base64' && is_string($reply['content'] ?? null)
+        ? base64_decode($reply['content'], true) : false;
+    if (!is_string($bytes) || !hash_equals($sha, sha1('blob ' . strlen($bytes) . "\0" . $bytes))) {
+        throw new RuntimeException('Blob integrity check failed.');
+    }
+    if (strpos($bytes, "version https://git-lfs.github.com/spec/v1\n") === 0) {
+        throw new RuntimeException('Git LFS content is not supported by this installer.');
+    }
+    return $bytes;
+}
+
+/** Stage and verify all needed bodies before any site file changes. Return durable removal candidates. */
+function incremental_apply(string $root, array $next, array $previous, array $pending, array $keep, bool $prune, callable $fetch): array {
+    $stage = sys_get_temp_dir() . '/pull-blobs-' . bin2hex(random_bytes(12));
+    if (!mkdir($stage, 0700)) throw new RuntimeException('Cannot create private download directory.');
+    $writes = [];
+    $blobs = [];
+    $deletes = [];
+    $copied = 0;
+    $deleted = $prune ? 0 : null;
+    $blocked = 0;
+    try {
+        foreach ($next as $path => $sha) {
+            $path = (string)$path;
+            if (incremental_kept($path, $keep)) continue;
+            $local = incremental_local($root, $path);
+            if (incremental_file_sha($local) === $sha) continue;
+            if (!isset($blobs[$sha])) {
+                $content = incremental_blob($fetch($sha), $sha);
+                if (file_put_contents($stage . '/' . $sha, $content) !== strlen($content)) {
+                    throw new RuntimeException('Cannot stage a downloaded file.');
+                }
+                $blobs[$sha] = true;
             }
-        } elseif (!is_file($s)) {
-            @unlink($d);
-            $files++;
+            $writes[$path] = $sha;
         }
-    }
+        $pending = array_diff_key($pending + $previous, $next);
+        foreach ($pending as $path => $sha) {
+            $path = (string)$path;
+            if (!is_string($sha) || !incremental_sha($sha) || !incremental_path($path) || incremental_kept($path, $keep)) {
+                unset($pending[$path]);
+                continue;
+            }
+            if (!$prune) continue;
+            try {
+                $local = incremental_local($root, $path);
+                $actual = incremental_file_sha($local);
+                if ($actual === null) unset($pending[$path]);
+                elseif ($actual === $sha) $deletes[$path] = $sha;
+                else $blocked++;
+            } catch (RuntimeException $error) { $blocked++; }
+        }
+        foreach ($writes as $path => $sha) {
+            $local = incremental_local($root, (string)$path);
+            $dir = dirname($local);
+            if ((!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir))
+                || !replaceFile($stage . '/' . $sha, incremental_local($root, (string)$path))) {
+                throw new RuntimeException('A file could not be installed: ' . $path);
+            }
+            $copied++;
+        }
+        foreach ($deletes as $path => $sha) {
+            $local = incremental_local($root, (string)$path);
+            $actual = incremental_file_sha($local);
+            if ($actual === null) { unset($pending[$path]); continue; }
+            if ($actual !== $sha) { $blocked++; continue; }
+            if (!@unlink($local)) throw new RuntimeException('A tracked file could not be removed: ' . $path);
+            unset($pending[$path]);
+            $deleted++;
+        }
+        return ['copied' => $copied, 'downloaded' => count($blobs), 'deleted' => $deleted, 'blocked' => $blocked, 'pending' => $pending];
+    } finally { cleanup($stage); }
 }
 
-function rmTree(string $dir, int &$files, int &$dirs): void {
-    $it = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS),
-        RecursiveIteratorIterator::CHILD_FIRST
-    );
-    foreach ($it as $f) {
-        if ($f->isDir() && !$f->isLink()) { @rmdir($f->getPathname()); $dirs++; }
-        else { @unlink($f->getPathname()); $files++; }
+function incremental_lock() {
+    $file = __DIR__ . '/' . DEPLOY_LOCK;
+    if (is_link($file) || (file_exists($file) && !is_file($file))) throw new RuntimeException('Unsafe lock path.');
+    $old = umask(0077);
+    try { $lock = @fopen($file, 'c'); } finally { umask($old); }
+    if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
+        if (is_resource($lock)) fclose($lock);
+        throw new RuntimeException('Another pull or settings update is running.');
     }
-    if (@rmdir($dir)) $dirs++;
+    return $lock;
+}
+
+function tracking_interval($value): ?int {
+    if (!is_int($value) && !is_string($value)) return null;
+    return filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => AUTO_INTERVAL_MIN, 'max_range' => 86400]]) ?: null;
+}
+
+function pull_csrf(string $hash): string {
+    $cookie = $_COOKIE[AUTH_COOKIE] ?? '';
+    if ($hash === '' || !is_string($cookie) || !auth_token_valid($cookie, $hash)) return '';
+    return hash_hmac('sha256', 'pull-control|' . $cookie, $hash);
+}
+
+function pull_checked_form(string $hash): bool {
+    $csrf = pull_csrf($hash);
+    return $csrf !== '' && isset($_POST['csrf']) && is_string($_POST['csrf']) && hash_equals($csrf, $_POST['csrf']);
+}
+
+function incremental_github_index(array $config, string $sha, string $token, array $keep, ?callable $api = null): array {
+    $api = $api ?? 'gh_api';
+    $repo = $config['repo'];
+    if (!incremental_sha($sha) || !preg_match('~\A[a-z0-9_.-]+/[a-z0-9_.-]+\z~iD', $repo)
+        || array_intersect(explode('/', $repo), ['.', '..'])) throw new RuntimeException('Invalid GitHub repository or revision.');
+    [$tree, $error] = $api('/repos/' . $repo . '/git/trees/' . $sha . '?recursive=1', $token);
+    if (!is_array($tree) || ($tree['truncated'] ?? null) !== false || ($tree['sha'] ?? null) !== $sha || !is_array($tree['tree'] ?? null)) {
+        throw new RuntimeException('GitHub did not return a complete tree. ' . ($error ?: 'Tree unavailable or truncated.'));
+    }
+    return incremental_index($tree['tree'], $config['subdir'], $keep);
+}
+
+function incremental_github_blob(string $repo, string $sha, string $token): array {
+    if (!incremental_sha($sha)) throw new RuntimeException('Invalid blob revision.');
+    [$blob, $error] = gh_api('/repos/' . $repo . '/git/blobs/' . $sha, $token);
+    if (!is_array($blob)) throw new RuntimeException('GitHub could not return a changed blob. ' . $error);
+    return $blob;
+}
+
+// ---------- atomic copy and temporary cleanup ----------
+
+function replaceFile(string $src, string $dst): bool {
+    $dir = dirname($dst);
+    $swap = tempnam($dir, '.pull-swap-');
+    if ($swap === false) return false;
+    try {
+        if (dirname($swap) !== $dir || !@copy($src, $swap) || is_link($dst)) return false;
+        if (!@chmod($swap, is_file($dst) ? (fileperms($dst) & 0777) : 0644)) return false;
+        return @rename($swap, $dst);
+    } finally { if (is_file($swap)) @unlink($swap); }
 }
 
 function cleanup(string $dir): void {
@@ -1121,7 +1142,9 @@ function auth_token_valid(string $token, string $hash): bool {
 function auth_cookie_set(string $hash, bool $remember): void {
     $ttl     = $remember ? AUTH_REMEMBER_TTL : AUTH_SESSION_TTL;
     $expires = time() + $ttl;
-    setcookie(AUTH_COOKIE, auth_token($hash, $expires), [
+    $cookie = auth_token($hash, $expires);
+    $_COOKIE[AUTH_COOKIE] = $cookie; // The unlock response can render its authenticated form.
+    setcookie(AUTH_COOKIE, $cookie, [
         'expires'  => $remember ? $expires : 0, // 0 = cookie dies with the browser session
         'path'     => auth_cookie_path(),
         'secure'   => auth_is_https(),
@@ -1193,7 +1216,7 @@ function handle_setup_post(string $configPath): void {
     $timezone = trim((string)($_POST['timezone'] ?? 'UTC'));
     $keepRaw  = (string)($_POST['keep_files'] ?? '');
     $password = (string)($_POST['password'] ?? '');
-    $purge    = isset($_POST['purge']);
+    $purge    = false;
     $prRaw    = trim((string)($_POST['pr_number'] ?? ''));
     $autoPull = isset($_POST['auto_pull']);
     $intRaw   = trim((string)($_POST['auto_interval'] ?? ''));
@@ -1214,9 +1237,9 @@ function handle_setup_post(string $configPath): void {
     if ($source === 'pr' && $ghToken === '' && (string)(getenv('GITHUB_TOKEN') ?: '') === '') {
         $errors[] = 'pull request tracking needs a token with Pull requests: Read — use the link above to create one';
     }
-    $interval = $intRaw === '' ? AUTO_INTERVAL_DEF : (int)$intRaw;
+    $interval = $intRaw === '' ? AUTO_INTERVAL_DEF : (tracking_interval($intRaw) ?? 0);
     if ($interval < AUTO_INTERVAL_MIN) {
-        $errors[] = 'check interval must be at least ' . AUTO_INTERVAL_MIN . ' seconds';
+        $errors[] = 'check interval must be between ' . AUTO_INTERVAL_MIN . ' and 86400 seconds';
     }
     if ($repo === '' || !preg_match('~^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$~', $repo)) {
         $errors[] = 'repo must look like "owner/name"';
@@ -1290,8 +1313,7 @@ function render_setup_form(array $values = [], array $errors = []): void {
     $keep     = $h($values['keep_files'] ?? 'pull.php, pull-config.php');
     $prNumber = $h($values['pr_number'] ?? '');
     $interval = $h($values['auto_interval'] ?? AUTO_INTERVAL_DEF);
-    // Password is never echoed back into the form; purge defaults to on for new installs.
-    $purge    = (bool)($values['purge'] ?? true);
+    // Password is never echoed back into the form.
     $autoPull = (bool)($values['auto_pull'] ?? true);
 
     header('Content-Type: text/html; charset=utf-8');
@@ -1431,17 +1453,6 @@ function render_setup_form(array $values = [], array $errors = []): void {
         ]
     );
 
-    setup_check(
-        'purge', 'Delete files that are gone from the repository',
-        $purge,
-        [
-            'Runs after each copy and makes this directory an exact mirror of the repo folder: anything not in the repo is deleted.',
-            'Off: files deleted from the repo stay on the server forever and pile up.',
-            'Files listed above under &laquo;Files to preserve&raquo; are never touched. Deletion is skipped entirely if the download or unpack fails.',
-        ],
-        'Irreversible: deleted files go straight from disk, not to a recycle bin. Anything created on the server and absent from the repo — uploads, caches, logs — is lost unless it is in the preserve list.'
-    );
-
     echo "<button type=\"submit\" class=\"btn\">$ save_config</button>";
     echo "</form>";
     echo "</div>"; // .term
@@ -1501,7 +1512,7 @@ function render_setup_done(array $config): void {
     echo "  subdir:   " . $h($config['subdir']) . "\n";
     echo "  timezone: " . $h($config['timezone']) . "\n";
     echo "  password: " . ($config['password_hash'] !== '' ? "set (asked before every pull)" : "not set (anyone with the URL can deploy)") . "\n";
-    echo "  purge:    " . ($config['purge'] ? "on — files missing from the repo are deleted, irreversibly" : "off — obsolete files stay in place") . "\n";
+    echo "  deletion: off unless explicitly selected for one manual pull\n";
     echo "  tracking: " . ($config['source'] === 'pr'
         ? "pull request #" . $h($config['pr_number']) . " (its head commit is deployed)"
         : "branch " . $h($config['branch'])) . "\n";
@@ -1657,9 +1668,10 @@ function watch_js(): string {
   const out    = document.getElementById('out');
   const autoEl = document.getElementById('auto');
   const nowEl  = document.getElementById('now');
+  const pruneEl = document.getElementById('prune');
   const tickEl = document.getElementById('tick');
   const every  = Math.max(15, cfg.interval | 0);
-  let running = false, left = 0, lastSha = null;
+  let running = false, polling = false, left = 0, lastSha = null;
 
   const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
     c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1756,14 +1768,18 @@ function watch_js(): string {
     return data;
   }
 
-  async function deploy(reason){
+  async function deploy(reason, automatic = false){
     if (running) return;
     running = true;
     nowEl.disabled = true;
     line('');
     line('$ pull.php — ' + reason, ' is-cmd');
     try {
-      const res = await fetch('?plain=1&_=' + Date.now(), {cache:'no-store'});
+      const remove = !automatic && Boolean(pruneEl && pruneEl.checked);
+      if (pruneEl && !automatic) pruneEl.checked = false;
+      const body = !automatic && cfg.csrf ? new URLSearchParams({pull_action:'deploy', csrf:cfg.csrf, prune:remove ? '1' : '0'}) : null;
+      const url = '?plain=1' + (automatic ? '&check=1' : '') + '&_=' + Date.now();
+      const res = await fetch(url, body ? {method:'POST', body, cache:'no-store'} : {cache:'no-store'});
       if (res.status === 401){
         line('unauthorized — reload the page and unlock', ' is-err');
       } else if (res.body && res.body.getReader){
@@ -1795,13 +1811,16 @@ function watch_js(): string {
   }
 
   async function cycle(){
+    if (polling || running) return;
+    polling = true;
+    try {
     const s = await poll();
     // A pinned directory is sitting on a rollback on purpose — never deploy over it
     // by ourselves; only the explicit deploy_now button leaves that state.
     if (s && s.changed && !s.pinned && autoEl.checked && !running){
-      await deploy('auto-deploy: tracked head moved');
+      await deploy('auto-deploy: tracked head moved', true);
     }
-    left = every;
+    } finally { polling = false; left = every; }
   }
 
   nowEl.addEventListener('click', () => deploy('manual deploy'));
