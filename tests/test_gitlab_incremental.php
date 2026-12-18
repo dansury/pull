@@ -31,4 +31,30 @@ foreach ([[null, 'unavailable'], [['message' => 'not a list'], ''], [$pages[0], 
     catch (RuntimeException $error) { $rejected = true; }
     if (!$rejected || count($calls) !== 2) throw new RuntimeException('Partial or duplicate tree must stop the deployment');
 }
-echo "GitLab immutable fork and complete pagination fixtures passed\n";
+$state = ['sha'=>$revision, 'scope'=>'fixture', 'project'=>'123', 'keep_hash'=>'policy'];
+if (!incremental_current($state, ['sha'=>$revision], 'fixture', '123', 'policy')
+    || incremental_current($state, ['sha'=>$revision], 'fixture', '999', 'policy')
+    || incremental_current($state, ['sha'=>$revision], 'fixture', '123', 'different')) {
+    throw new RuntimeException('Same-head shortcut ignored project or protected-path configuration.');
+}
+$root = sys_get_temp_dir() . '/pull-gitlab-delta-' . bin2hex(random_bytes(6));
+mkdir($root, 0700);
+try {
+    file_put_contents($root . '/unchanged.txt', 'local edit');
+    $content = 'one changed path';
+    $changed = sha1('blob ' . strlen($content) . "\0" . $content);
+    $prior = ['unchanged.txt' => $blob, 'removed.txt' => $blob];
+    $result = incremental_apply($root, ['unchanged.txt'=>$blob, 'changed.txt'=>$changed], $prior, [], ALWAYS_KEEP, false,
+        static function (string $sha) use ($changed, $content): array {
+            if ($sha !== $changed) throw new RuntimeException('Fetched an unchanged upstream file.');
+            return ['encoding'=>'base64', 'content'=>base64_encode($content)];
+        }, true);
+    if ($result['downloaded'] !== 1 || $result['copied'] !== 1 || $result['deleted'] !== null
+        || file_get_contents($root . '/unchanged.txt') !== 'local edit') {
+        throw new RuntimeException('A known GitLab change touched files outside the delta.');
+    }
+} finally {
+    foreach (glob($root . '/*') as $path) unlink($path);
+    rmdir($root);
+}
+echo "GitLab immutable fork, pagination, and protected delta fixtures passed\n";

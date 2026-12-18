@@ -72,12 +72,28 @@ try {
     if (function_exists('incremental_github_index')) {
         $head = str_repeat('a',40);
         $config = ['repo'=>'org/shop', 'subdir'=>'site'];
+        $tree = str_repeat('b',40);
+        $scope = 'fixture-scope';
+        $keepHash = 'fixture-keep';
+        $state = ['sha'=>$head,'scope'=>$scope,'keep_fingerprint'=>$keepHash,'managed'=>$next];
+        check(incremental_current($state, ['sha'=>$head], $scope, $keepHash), 'unchanged exact commit avoids all file work');
+        check(!incremental_current($state, ['sha'=>$head], $scope, 'changed'), 'changed keep rules invalidate fast path');
+        check(incremental_kept('.agents/skills/example.md', $keep) && incremental_kept('.github/workflows/check.yml', $keep), 'keep local source tooling');
+        file_put_contents($root . '/same.txt', 'local edit after previous deploy');
+        $unchanged = incremental_apply($root, $next, $next, [], $keep, false, $fetch, true);
+        check($unchanged['downloaded'] === 0 && file_get_contents($root . '/same.txt') === 'local edit after previous deploy', 'unchanged upstream blob does not replace locally edited file');
         $index = incremental_github_index($config,$head,'',$keep,
-            static function (string $url) use ($head,$rows): array {
-                check($url === '/repos/org/shop/git/trees/' . $head . '?recursive=1', 'read exact SHA from GitHub tree');
-                return [['tree'=>$rows, 'sha'=>$head, 'truncated'=>false], ''];
+            static function (string $url) use ($head,$tree,$rows): array {
+                if ($url === '/repos/org/shop/git/commits/' . $head) return [['sha'=>$head, 'tree'=>['sha'=>$tree]], ''];
+                check($url === '/repos/org/shop/git/trees/' . $tree . '?recursive=1', 'read immutable tree SHA rather than commit SHA');
+                return [['tree'=>$rows, 'sha'=>$tree, 'truncated'=>false], ''];
             });
         check($index === $next, 'provider index');
+        check(incremental_github_index($config,$head,'',$keep,
+            static function (string $url) use ($tree,$rows): array {
+                check($url === '/repos/org/shop/git/trees/' . $tree . '?recursive=1', 'known tree skips commit request');
+                return [['tree'=>$rows,'sha'=>$tree,'truncated'=>false],''];
+            }, $tree) === $next, 'provider index from branch metadata');
         reject(static function () use ($config,$head,$keep): void {
             incremental_github_index($config,$head,'',$keep,static function (): array {
                 return [['tree'=>[], 'truncated'=>true], ''];

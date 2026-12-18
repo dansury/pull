@@ -35,6 +35,10 @@ class PullTests(unittest.TestCase):
     def args(self, *extra):
         return pull.parse_args(['owner/repo', '--target', str(self.target), '--subdir', 'public', *extra])
 
+    @staticmethod
+    def tree_id(commit):
+        return hashlib.sha1(('tree:' + commit).encode()).hexdigest()
+
     def fixture_api(self, url, token, provider):
         if '/git/trees/' in url:
             revision = url.split('/git/trees/', 1)[1].split('?', 1)[0]
@@ -51,12 +55,15 @@ class PullTests(unittest.TestCase):
             content = next(body for files in self.tree.values() for body in files.values() if git_sha(body) == sha)
             return {'content': base64.b64encode(content.encode()).decode(), 'encoding': 'base64',
                     'size': len(content.encode()), 'sha': sha}
+        if '/git/commits/' in url:
+            revision = url.rsplit('/', 1)[-1]
+            return {'sha': revision, 'tree': {'sha': self.tree_id(revision)}}
         if '/commits/' in url:
-            return {'sha': self.sha}
+            return {'sha': self.sha, 'commit': {'tree': {'sha': self.tree_id(self.sha)}}}
         raise AssertionError('Unexpected URL: ' + url)
 
     def deploy(self, args):
-        self.tree[self.sha] = self.content.copy()
+        self.tree[self.tree_id(self.sha)] = self.content.copy()
         with patch.object(pull, 'api', side_effect=self.fixture_api), contextlib.redirect_stdout(io.StringIO()):
             pull.run(args)
 
@@ -129,6 +136,44 @@ class PullTests(unittest.TestCase):
         self.assertEqual((self.target / 'edited').read_text(), 'operator edit')
         self.assertEqual(self.downloads, [git_sha('revised')])
 
+    def test_manual_unchanged_head_skips_tree_and_blob_requests(self):
+        self.deploy(self.args())
+        (self.target / 'index.html').write_text('local edit')
+        with patch.object(pull, 'api', return_value={'sha': self.sha}) as requests, contextlib.redirect_stdout(io.StringIO()) as output:
+            pull.run(self.args())
+        self.assertEqual(output.getvalue().strip(), 'UP-TO-DATE')
+        requests.assert_called_once()
+        self.assertIn('/commits/', requests.call_args.args[0])
+        self.assertEqual((self.target / 'index.html').read_text(), 'local edit')
+
+    def test_repository_delta_does_not_restore_local_drift(self):
+        self.content.update(steady='original', removed='old', missing='original missing')
+        self.deploy(self.args())
+        (self.target / 'steady').write_text('local edit')
+        (self.target / 'missing').unlink()
+        self.content.update({'index.html': 'revised'})
+        del self.content['removed']
+        self.sha = 'b' * 40
+        self.downloads.clear()
+        self.deploy(self.args())
+        self.assertEqual(self.downloads, [git_sha('revised')])
+        self.assertEqual((self.target / 'steady').read_text(), 'local edit')
+        self.assertFalse((self.target / 'missing').exists())
+        self.assertTrue((self.target / 'removed').exists())
+        self.deploy(self.args('--purge'))
+        self.assertEqual(self.downloads, [git_sha('revised')])
+        self.assertFalse((self.target / 'removed').exists())
+
+    def test_same_revision_rechecks_when_keep_configuration_changes(self):
+        self.content.update({'extra.txt': 'optional', '.claude/skills/tool': 'source tooling'})
+        self.deploy(self.args('--keep', 'extra.txt'))
+        self.assertFalse((self.target / 'extra.txt').exists())
+        self.downloads.clear()
+        self.deploy(self.args())
+        self.assertEqual(self.downloads, [git_sha('optional')])
+        self.assertEqual((self.target / 'extra.txt').read_text(), 'optional')
+        self.assertFalse((self.target / '.claude').exists())
+
     def test_gitlab_paginated_tree_and_fork_blob(self):
         args = pull.parse_args(['group/repo', '--provider', 'gitlab', '--mr', '42'])
         entry = {'sha': self.sha, 'project': '123'}
@@ -168,8 +213,17 @@ class PullTests(unittest.TestCase):
             with patch.object(pull, 'api', return_value=blob), self.assertRaises(pull.PullError):
                 pull.fetch_blob(args, entry, '', sha)
 
+    def test_github_reads_distinct_immutable_tree_for_commit(self):
+        tree = self.tree_id(self.sha)
+        entry = {'sha': self.sha, 'project': 'owner/repo'}
+        replies = [{'sha': self.sha, 'tree': {'sha': tree}}, {'sha': tree, 'truncated': False, 'tree': []}]
+        with patch.object(pull, 'api', side_effect=replies) as api:
+            self.assertEqual(pull.tree_rows(self.args(), entry, ''), [])
+            self.assertTrue(api.call_args_list[0].args[0].endswith('/git/commits/' + self.sha))
+            self.assertTrue(api.call_args_list[1].args[0].endswith('/git/trees/' + tree + '?recursive=1'))
+
     def test_truncated_github_tree_never_downloads(self):
-        with patch.object(pull, 'api', side_effect=[{'sha': self.sha}, {'truncated': True, 'tree': []}]), \
+        with patch.object(pull, 'api', side_effect=[{'sha': self.sha, 'commit': {'tree': {'sha': self.tree_id(self.sha)}}}, {'truncated': True, 'tree': []}]), \
                 self.assertRaises(pull.PullError):
             pull.run(self.args())
         self.assertFalse((self.target / pull.STATE).exists())

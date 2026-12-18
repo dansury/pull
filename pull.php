@@ -2,7 +2,7 @@
 // Parse-safe bootstrap: older PHP versions must report requirements, not a syntax error.
 if (PHP_VERSION_ID < 70400) {
     if (!headers_sent()) http_response_code(503);
-    echo '<!doctype html><meta charset="utf-8"><h1>Обновите PHP на хостинге</h1><p>Требуется PHP 7.4 или новее; рекомендуется 8.1+. Сейчас: ' . htmlspecialchars(PHP_VERSION, ENT_QUOTES, 'UTF-8') . '</p><p>Сервер: ' . htmlspecialchars(isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : 'версия не раскрывается', ENT_QUOTES, 'UTF-8') . '</p><p>Попросите хостинг переключить PHP и включить zip и cURL. Для .htaccess нужен Apache 2.4+, для nginx — аналогичные запреты доступа.</p>';
+    echo '<!doctype html><meta charset="utf-8"><h1>Обновите PHP на хостинге</h1><p>Требуется PHP 7.4 или новее; рекомендуется 8.1+. Сейчас: ' . htmlspecialchars(PHP_VERSION, ENT_QUOTES, 'UTF-8') . '</p><p>Сервер: ' . htmlspecialchars(isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : 'версия не раскрывается', ENT_QUOTES, 'UTF-8') . '</p><p>Попросите хостинг переключить PHP и включить cURL. Для .htaccess нужен Apache 2.4+, для nginx — аналогичные запреты доступа.</p>';
     exit;
 }
 $neurosaas_engine = <<<'NEUROSAAS_ENGINE_20'
@@ -34,7 +34,7 @@ const CONFIG_FILE = 'pull-config.php';
 const STATE_FILE  = 'pull-state.json';
 const DEPLOY_LOCK = 'pull-deploy.lock';
 const ALWAYS_KEEP = ['pull.php', 'pull-config.php', 'pull-state.json', DEPLOY_LOCK,
-    '.git', '.env', 'data', 'storage', 'uploads', 'vendor', 'node_modules', 'pull-archives', 'config.php', 'ai-config.php'];
+    '.git', '.env', 'data', 'storage', 'uploads', 'vendor', 'node_modules', 'pull-archives', 'config.php', 'ai-config.php', '.agents', '.claude', '.codex', '.github'];
 
 // Prefilled fine-grained token form: everything but the repository picker can be
 // set from the URL. See docs.github.com -> "Pre-filling personal access token details".
@@ -198,29 +198,28 @@ if ($checkOnly && !$isRollback && !empty($state['pinned'])) {
     exit;
 }
 
-if ($checkOnly) {
-    if (($state['scope'] ?? null) === $scope && $track['sha'] === $deployed) {
-        term("check: already up to date — nothing to do");
-        print_finish_banner($startTs, $startStr, $tz, true, 0, null, 'UP-TO-DATE');
-        end_output();
-        exit;
-    } else {
-        term("check: new commit found — deploying");
-    }
-}
-term("");
-
 $target = __DIR__;
 $keep = array_values(array_unique(array_merge(ALWAYS_KEEP, $config['keep_files'])));
-$managed = ($state['scope'] ?? null) === $scope && is_array($state['managed'] ?? null)
-    ? $state['managed'] : [];
+sort($keep, SORT_STRING);
+$keepFingerprint = hash('sha256', implode("\0", $keep));
+if (!$isRollback && !$prune && empty($state['pinned']) && incremental_current($state, $track, $scope, $keepFingerprint)) {
+    term('downloaded 0 changed blobs; installed 0 files');
+    print_finish_banner($startTs, $startStr, $tz, true, 0, null, 'UP-TO-DATE', $track);
+    end_output();
+    exit;
+}
+if ($checkOnly) term('check: new commit found — deploying');
+term("");
+
+$knownPrior = ($state['scope'] ?? null) === $scope && is_array($state['managed'] ?? null);
+$managed = $knownPrior ? $state['managed'] : [];
 $pending = ($state['scope'] ?? null) === $scope && is_array($state['pending_removals'] ?? null)
     ? $state['pending_removals'] : [];
 try {
-    $next = incremental_github_index($config, $track['sha'], $ghToken, $keep);
+    $next = incremental_github_index($config, $track['sha'], $ghToken, $keep, null, $track['tree_sha'] ?? null);
     if (($state['scope'] ?? null) === null && incremental_sha($deployed)) {
         // Migrate old state only when the old commit is still verifiable in this repository.
-        try { $managed = incremental_github_index($config, $deployed, $ghToken, $keep); }
+        try { $managed = $deployed === $track['sha'] ? $next : incremental_github_index($config, $deployed, $ghToken, $keep); }
         catch (RuntimeException $error) {
             term('warning: previous tree not available; untracked files will be preserved');
         }
@@ -228,7 +227,7 @@ try {
     $result = incremental_apply($target, $next, $managed, $pending, $keep, $prune && !$isRollback,
         static function (string $sha) use ($config, $ghToken): array {
             return incremental_github_blob($config['repo'], $sha, $ghToken);
-        });
+        }, $knownPrior);
     $copied = $result['copied'];
     $deleted = $result['deleted'];
     term('downloaded ' . $result['downloaded'] . ' changed blobs; installed ' . $copied . ' files');
@@ -255,7 +254,7 @@ state_record_deploy([
     'files'    => $copied,
     'deleted'  => $deleted,
     'rollback' => $isRollback,
-], $isRollback, ['scope' => $scope, 'managed' => $next, 'pending_removals' => $result['pending']]);
+], $isRollback, ['scope' => $scope, 'keep_fingerprint' => $keepFingerprint, 'managed' => $next, 'pending_removals' => $result['pending']]);
 } catch (RuntimeException $error) {
     term('error: files were processed, but deployment state was not saved; retry after checking storage');
     print_finish_banner($startTs, $startStr, $tz, false);
@@ -580,7 +579,7 @@ function resolve_target(array $config, string $token): array {
         $out['label'] = "PR #{$n} \"{$out['pr']['title']}\" [{$out['pr']['state']}"
                       . ($out['pr']['draft'] ? ', draft' : '') . "] "
                       . "{$out['pr']['head']} -> {$out['pr']['base']} by {$out['pr']['author']}";
-        if ($out['sha'] === '') {
+        if (!incremental_sha($out['sha'])) {
             $out['error'] = "pull request #{$n} has no head commit (deleted branch?)";
             $out['fatal'] = true;
         }
@@ -592,13 +591,13 @@ function resolve_target(array $config, string $token): array {
 
     [$commit, $err] = gh_api("/repos/{$config['repo']}/commits/{$config['branch']}", $token);
     if ($commit === null) {
-        // Not fatal: the branch zip is downloadable without the API, we just lose
-        // change detection, so ?check=1 will pull every time instead of skipping.
-        $out['error'] = "cannot read the head of {$config['branch']}: {$err} — "
-                      . "deploying the branch tip without change tracking";
+        $out['error'] = "cannot read the head of {$config['branch']}: {$err}";
+        $out['fatal'] = true;
         return $out;
     }
     $out['sha']    = (string)($commit['sha'] ?? '');
+    $treeSha = $commit['commit']['tree']['sha'] ?? null;
+    if (is_string($treeSha) && incremental_sha($treeSha)) $out['tree_sha'] = $treeSha;
     $message       = (string)($commit['commit']['message'] ?? '');
     $out['commit'] = [
         'message' => trim(explode("\n", $message)[0]),
@@ -936,7 +935,8 @@ function incremental_blob(array $reply, string $sha): string {
 }
 
 /** Stage and verify all needed bodies before any site file changes. Return durable removal candidates. */
-function incremental_apply(string $root, array $next, array $previous, array $pending, array $keep, bool $prune, callable $fetch): array {
+function incremental_apply(string $root, array $next, array $previous, array $pending, array $keep, bool $prune, callable $fetch,
+    bool $knownPrior = false): array {
     $stage = sys_get_temp_dir() . '/pull-blobs-' . bin2hex(random_bytes(12));
     if (!mkdir($stage, 0700)) throw new RuntimeException('Cannot create private download directory.');
     $writes = [];
@@ -948,7 +948,7 @@ function incremental_apply(string $root, array $next, array $previous, array $pe
     try {
         foreach ($next as $path => $sha) {
             $path = (string)$path;
-            if (incremental_kept($path, $keep)) continue;
+            if (incremental_kept($path, $keep) || ($knownPrior && ($previous[$path] ?? null) === $sha)) continue;
             $local = incremental_local($root, $path);
             if (incremental_file_sha($local) === $sha) continue;
             if (!isset($blobs[$sha])) {
@@ -1026,13 +1026,28 @@ function pull_checked_form(string $hash): bool {
     return $csrf !== '' && isset($_POST['csrf']) && is_string($_POST['csrf']) && hash_equals($csrf, $_POST['csrf']);
 }
 
-function incremental_github_index(array $config, string $sha, string $token, array $keep, ?callable $api = null): array {
+function incremental_current(array $state, array $track, string $scope, string $keepFingerprint): bool {
+    return incremental_sha($track['sha']) && ($state['sha'] ?? null) === $track['sha']
+        && ($state['scope'] ?? null) === $scope && ($state['keep_fingerprint'] ?? null) === $keepFingerprint
+        && is_array($state['managed'] ?? null);
+}
+
+function incremental_github_index(array $config, string $sha, string $token, array $keep, ?callable $api = null,
+    ?string $treeSha = null): array {
     $api = $api ?? 'gh_api';
     $repo = $config['repo'];
     if (!incremental_sha($sha) || !preg_match('~\A[a-z0-9_.-]+/[a-z0-9_.-]+\z~iD', $repo)
         || array_intersect(explode('/', $repo), ['.', '..'])) throw new RuntimeException('Invalid GitHub repository or revision.');
-    [$tree, $error] = $api('/repos/' . $repo . '/git/trees/' . $sha . '?recursive=1', $token);
-    if (!is_array($tree) || ($tree['truncated'] ?? null) !== false || ($tree['sha'] ?? null) !== $sha || !is_array($tree['tree'] ?? null)) {
+    if ($treeSha === null) {
+        [$commit, $error] = $api('/repos/' . $repo . '/git/commits/' . $sha, $token);
+        $treeSha = $commit['tree']['sha'] ?? null;
+        if (!is_array($commit) || ($commit['sha'] ?? null) !== $sha || !is_string($treeSha) || !incremental_sha($treeSha)) {
+            throw new RuntimeException('GitHub did not return the pinned commit tree. ' . ($error ?: 'Commit tree unavailable.'));
+        }
+    }
+    if (!incremental_sha($treeSha)) throw new RuntimeException('Invalid pinned tree revision.');
+    [$tree, $error] = $api('/repos/' . $repo . '/git/trees/' . $treeSha . '?recursive=1', $token);
+    if (!is_array($tree) || ($tree['truncated'] ?? null) !== false || ($tree['sha'] ?? null) !== $treeSha || !is_array($tree['tree'] ?? null)) {
         throw new RuntimeException('GitHub did not return a complete tree. ' . ($error ?: 'Tree unavailable or truncated.'));
     }
     return incremental_index($tree['tree'], $config['subdir'], $keep);
