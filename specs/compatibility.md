@@ -9,4 +9,4 @@ any PHP-side fallback. Apache 2.4+ is relevant to .htaccess protections; nginx
 requires equivalent rules. The engine and user settings remain unchanged.
 
 Validation: lint and library-only engine load under PHP 8.3. Preserve all prior
-deployment, credential, archive and rollback behavior.
+deployment, credential and rollback behavior.

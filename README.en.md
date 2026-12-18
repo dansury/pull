@@ -7,10 +7,9 @@
 Three variants: [GitHub hosting](pull.php), [GitLab hosting](gitlab/pull-gitlab.php),
 and [local Python CLI](pull.py). See [setup and CLI examples](docs/variants.en.md).
 
-`pull.php` downloads a ZIP archive of the chosen branch, unpacks it and copies
-the contents of the folder you pick into the directory the script itself lives
-in. No git, no SSH, no shell access on the server — just PHP and plain outbound
-HTTPS.
+`pull.php` reads the exact commit’s file index and downloads only missing or
+changed files in the chosen directory. Unchanged files are not downloaded or
+rewritten. No Git, SSH or ZIP support is required: just PHP and outbound HTTPS.
 
 It can track a **pull request** as well as a branch: the PR's head commit gets
 deployed, so a change can be looked at on a real server before it is merged. The
@@ -50,9 +49,7 @@ git.
 
 ### The solution
 
-One file, dropped into the site directory, that deploys when you open a link.
-The server's state becomes a copy of the GitHub branch — with mirror mode on,
-an exact copy, with no accumulated leftovers.
+One file opens a deployment panel in the site's directory. The updater fetches only files that need changing, with optional per-run cleanup of removed tracked files.
 
 ### Who it's for
 
@@ -71,7 +68,7 @@ an exact copy, with no accumulated leftovers.
 |---|---|---|
 | Deploy | FTP client, by hand, file by file | open a URL or one cron line |
 | Source of truth | "something is on the server" | a branch on GitHub |
-| Leftovers from old versions | pile up for years | removed automatically (mirror mode) |
+| Leftovers from old versions | pile up for years | removable during an explicit manual run |
 | Who can deploy | whoever has FTP configured | whoever has the `pull.php` password |
 | Infrastructure | — | none: no runner, no composer, no dependencies |
 | Setup | — | a browser form on first open |
@@ -99,35 +96,24 @@ Honest limits:
 
 ## How it works
 
-1. Asks the GitHub API for the current head of the tracked ref — a branch or a
-   pull request. The answer is printed before anything is downloaded.
-2. Downloads the archive of that exact commit
-   (`api.github.com/repos/…/zipball/<sha>`, with `codeload.github.com` as a
-   fallback). If the head could not be read, it falls back to the branch archive
-   the way it always did.
-3. Unpacks it into a temp directory (`sys_get_temp_dir()`).
-4. Locates the configured subdirectory (`subdir`) inside the archive.
-5. Copies its contents over the script's directory, skipping the preserve list.
-   A file is never rewritten in place: the new version is written next to it and
-   renamed over the old one, so a request in the middle of a deploy gets the old
-   file or the new one, never half of it. Files that did not change are not
-   touched at all — their modification time (the browser's cache key) survives
-   the deploy.
-6. If mirror mode is on, deletes everything in the directory that is no longer
-   in the repository.
-7. Writes the deployed commit to `pull-state.json` — that is how you can tell
-   what is live, how "deploy only what changed" works, and where the versions
-   offered for rollback come from.
-8. Cleans up temp files and prints a summary banner: status, start and end time,
-   duration, the commit, files changed and files deleted. Files that could not
-   be written are reported on a `warning:` line.
+1. Resolve the tracked branch or pull request to an exact commit and request
+   its Git tree.
+2. Hash local files and download only missing or different Git blobs. Verify
+   every required blob before making changes.
+3. Replace each changed file atomically, retaining local configuration and
+   the paths in `keep_files`. Record the exact SHA after successful processing.
+4. An explicitly checked manual deletion removes only previously tracked files
+   no longer in the tree and unchanged locally. A missing or incomplete tree
+   fails closed; the installer does not fall back to a ZIP.
+
+A password-protected panel lets you save the watch interval (15–86,400
+seconds). An external cron schedule is separate and is not changed by the panel.
 
 ## Requirements
 
 - PHP 7.4+
-- the `ZipArchive` extension
 - cURL, or `allow_url_fopen = On`
-- outbound HTTPS to `github.com` / `api.github.com` / `codeload.github.com`
+- outbound HTTPS to `api.github.com`
 - write access to the deploy directory
 - a token with `Contents: Read` — for a private repo, and for change tracking
   (without the API the script cannot tell whether the commit moved)
@@ -165,8 +151,7 @@ shows what is live and deploys new commits on its own.
 | `pr_number` | number of the pull request to track; empty means track the branch | `42` |
 | `password` | password required to run a deploy; empty means no password | `••••••` |
 | `auto_pull` | track the commit and deploy a new one automatically | on by default |
-| `auto_interval` | how often the tracking screen asks GitHub, seconds (minimum 15) | `60` |
-| `purge` | delete files that are no longer in the repository | on by default |
+| `auto_interval` | initial tracking interval, 15–86,400 seconds; adjustable in the panel | `60` |
 
 `pull.php`, `pull-config.php` and `pull-state.json` are always preserved,
 regardless of `keep_files`.
@@ -293,7 +278,7 @@ tracking screen, or simply opening `pull.php`. The output then carries an
 ### What a rollback does and does not do
 
 - A rollback is a deploy of old code over the directory, under the same
-  `keep_files` and mirror-mode rules. It does not roll back databases or files
+  `keep_files`; rollback does not delete files. It does not roll back databases or files
   uploaded by users.
 - GitHub must still serve the archive for that commit. For branches it almost
   always does; a PR head can disappear after a force-push, in which case the
@@ -305,36 +290,16 @@ tracking screen, or simply opening `pull.php`. The output then carries an
        -d "rollback=<full sha>" "https://your-site/pull.php?plain=1"
   ```
 
-## Deleting obsolete files (mirror mode)
+## Deleting obsolete files
 
-The `purge` option — the "Delete files that are gone from the repository"
-checkbox — is **on by default** for new installs.
+The password-protected panel has an unchecked deletion checkbox for a single
+manual run. It applies only to previously tracked files removed from the
+repository whose local bytes have not changed. Locally edited files, untracked
+files, protected folders and links are retained. Automatic runs and rollbacks
+never delete files. A legacy `purge` configuration key is ignored.
 
-What it does: after every copy it walks the directory and deletes everything
-that is not in the repository, making the directory an exact copy of the repo
-folder.
-
-> ⚠️ **This is irreversible.** Files are removed from disk; there is no recycle
-> bin. Anything created on the server and absent from the repository — user
-> uploads, caches, logs, config files — is deleted unless it is listed in
-> `keep_files`.
-
-What keeps it safe:
-
-- names in `keep_files` (plus `pull.php` and `pull-config.php` always) are
-  skipped entirely, including everything inside them if they are folders;
-- deletion runs **only after a successful copy** — a failed download or a broken
-  archive never deletes anything;
-- symlinks are not followed: the link itself is removed, whatever it points at
-  is left alone.
-
-With the option off, files removed from the repository stay on the server and
-have to be cleaned up by hand.
-
-**For existing installs:** an older `pull-config.php` has no `purge` key, and in
-that case mirror mode is treated as **off** — updating the script alone will
-never delete anything. To enable it, add `'purge' => true` to the config, or
-delete `pull-config.php` and run the setup again.
+Deletion is permanent and only runs after the update files were successfully
+verified and installed. An unavailable old index never authorizes broad cleanup.
 
 ## Access token
 
@@ -397,7 +362,6 @@ return [
     'keep_files'    => ['pull.php', 'pull-config.php', '.htaccess', 'uploads'],
     'timezone'      => 'Europe/Moscow',
     'password_hash' => '',       // password hash; empty means no password
-    'purge'         => true,     // delete files that are not in the repository
     'source'        => 'branch', // 'branch' or 'pr'
     'pr_number'     => 0,        // PR number when 'source' => 'pr'
     'auto_pull'     => true,     // the tracking screen deploys new commits itself
@@ -469,10 +433,9 @@ commit has not changed:
 The password is also accepted as `?password=…`, but that lands in web server
 logs and browser history — the header is safer.
 
-Response codes: `200` success (including "already up to date" and "pinned" with `check=1`),
-`401` password required or wrong, `403` IP not allowed, `502` archive download
-failed or the pull request could not be read, `500` unpack error, missing
-`ZipArchive`, subdirectory not found, or temp directory not writable.
+Response codes include `401` for missing or incorrect authentication,
+`403` for denied access, and `409` for a concurrent pull or settings update.
+An unresolved revision, incomplete tree, or failed download does not advance the installed SHA.
 
 Output is streamed, so failures found once copying is under way land in the text
 rather than in the status code — in scripts, read the `STATUS:` line at the end
@@ -480,17 +443,9 @@ rather than in the status code — in scripts, read the `STATUS:` line at the en
 
 ## Things to know
 
-- **Mirror mode deletes permanently.** Anything that must survive on the server
-  belongs either in the repository or in `keep_files`.
-- **`keep_files` only applies at the top level.** Nested paths
-  (`assets/config.json`) are not protected — inside subfolders everything is
-  both copied and deleted.
-- **The deploy is atomic per file, not as a whole.** No file is ever visible
-  half-written: it goes to a temporary `.<name>.pull-<pid>` next to itself and is
-  renamed over, keeping the old file's mode. But while the copy runs, some files
-  are already new and some still old. Where the host refuses the rename, the
-  file is copied over in place, as before. A symlink in the site directory stays
-  a symlink — the file is written through it.
+- File removal is an explicit, authenticated choice per manual pull.
+- `keep_files` accepts top-level names and nested paths such as `assets/config.json`.
+- Each file is atomically renamed into place; the whole update is not a transaction. The installer will not write through links.
 - **`pull.php` does not update itself.** It is always on the preserve list: a new
   version of the script is uploaded by hand over the old one, and
   `pull-config.php` and `pull-state.json` stay as they are.
