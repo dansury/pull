@@ -19,7 +19,7 @@ namespace {
     $USER->admin=true; $_SESSION=[];
     $html=render('');
     check(strpos($html,'Получить GitHub-токен')!==false && strpos($html,'Обновить модуль')===false,'missing token');
-    check(strpos($html,'target_name=dansury')!==false && strpos($html,'contents=read')!==false,'scoped official token link');
+    check(strpos($html,'target_name=dansury')!==false && strpos($html,'contents=read')!==false && strpos($html,'expires_in=none')!==false,'scoped official token link');
     $html=render($token);
     check(strpos($html,'Обновить модуль')!==false && strpos($html,'Получить GitHub-токен')===false && strpos($html,$token)===false,'ready token without disclosure');
     check(UpdateControl::classify(401,'','')==='invalid','401');check(UpdateControl::classify(404,'','')==='invalid','404');
