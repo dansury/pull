@@ -23,7 +23,7 @@ final class UpdateControl
         return 'https://github.com/settings/personal-access-tokens/new?' . http_build_query([
             'name' => substr('Deploy ' . ($parts[1] ?? $repo), 0, 40),
             'description' => 'Read-only deploy for ' . $repo,
-            'target_name' => $parts[0], 'contents' => 'read',
+            'target_name' => $parts[0], 'expires_in' => 'none', 'contents' => 'read',
         ], '', '&', PHP_QUERY_RFC3986);
     }
 
@@ -123,7 +123,7 @@ final class UpdateControl
                 </form>
             <?php else: ?>
                 <p><a class="adm-btn" href="<?= $e(self::tokenUrl($repo)) ?>" target="_blank" rel="noopener noreferrer">Получить GitHub-токен</a></p>
-                <p>На GitHub выберите Only select repositories → <b><?= $e($repo) ?></b>, создайте токен с Contents: Read и вставьте его сюда.</p>
+                <p>На GitHub выберите Only select repositories → <b><?= $e($repo) ?></b>, создайте токен с Contents: Read (без срока действия, если GitHub разрешает) и вставьте его сюда.</p>
                 <form method="post" action="<?= $e($url) ?>">
                     <?= bitrix_sessid_post() ?>
                     <input type="hidden" name="<?= $e($field) ?>" value="<?= $e($save) ?>">
